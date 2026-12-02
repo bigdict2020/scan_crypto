@@ -1,0 +1,16 @@
+services:
+  scanner:
+    build: .
+    image: crypto-scan:latest
+    container_name: crypto-scan
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Phnom_Penh
+    volumes:
+      - ./.env:/app/.env:ro
+      - ./future_coins.txt:/app/future_coins.txt
+      - ./scanning_logs.txt:/app/scanning_logs.txt
+      - ./state.json:/app/state.json
+    command: ["python", "scan_futures.py"]

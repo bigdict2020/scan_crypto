@@ -1,0 +1,10 @@
+# Secrets and runtime state (never commit)
+.env
+state.json
+scanning_logs.txt
+future_coins.txt
+backtest_report.json
+
+# Python cache
+__pycache__/
+*.py[cod]
