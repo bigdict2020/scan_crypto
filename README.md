@@ -11,6 +11,24 @@
 - Alert cooldown: 240 minutes per symbol per direction
 - Universe: all active Binance USDT-M/USDC-M and COIN-M perpetual futures
 
+## Binance request load
+
+The bot is deliberately light on the API:
+
+- **One klines request per symbol.** It fetches 500 × 15m candles and derives
+  the 4h series from them, instead of making a second request per symbol.
+- Scans run every **300 seconds** (`SCAN_INTERVAL`) because signals only change
+  when a 15m candle closes. A 60-second loop mostly repeats identical work.
+- `CONCURRENCY` caps simultaneous symbol requests (default **12**).
+- A shared backoff pauses all workers when Binance returns HTTP **429/418** or
+  "too many requests", then retries.
+- The position monitor runs every **60 seconds** by default; it can be disabled
+  with `MONITOR_ENABLED=false` without affecting the exchange-side TP/SL
+  brackets.
+
+This keeps a full 600+ symbol scan well below Binance's futures request-weight
+limit while still entering shortly after a signal candle closes.
+
 ## Trading
 
 When a signal fires the bot opens an **isolated market position on the selected
@@ -47,7 +65,8 @@ Order handling:
 
 ### Position monitor
 
-A background task checks all open positions every **10 seconds**:
+A background task checks all open positions every **60 seconds**
+(`MONITOR_INTERVAL`):
 
 - Closes at **+5% ROE** (`TAKE_PROFIT_ROE_PCT`) or **-100% of margin**
   (`STOP_LOSS_MARGIN_PCT`) even if the exchange bracket does not fire.
@@ -90,7 +109,7 @@ python scan_futures.py --backtest --bars 2000
 python scan_futures.py --backtest --bars 2000 --symbols BTC/USDT ETH/USDT --out report.json
 ```
 
-At startup, the script refreshes `future_coins.txt` from Binance and logs every scanned coin to `scanning_logs.txt`. After each full pass it sleeps 60 seconds.
+At startup, the script refreshes `future_coins.txt` from Binance and logs the scan universe to `scanning_logs.txt` (set `LOG_ALL_COINS=true` to list every symbol). After each pass it sleeps `SCAN_INTERVAL` seconds (default 300).
 
 ## Docker
 
@@ -114,6 +133,6 @@ Docker Compose bind-mounts `.env`, `future_coins.txt`, `scanning_logs.txt`, and 
 | `docker-compose.backtest.yml` | Backtest service override |
 | `requirements.txt` | Python dependencies |
 | `.dockerignore` / `.gitignore` | Exclude secrets, runtime data, and cache |
-| `.env.example` | Template for Telegram credentials |
+| `.env.example` | Template for credentials, trading, and scan pacing |
 
 Runtime-generated (gitignored): `.env`, `future_coins.txt`, `scanning_logs.txt`, `state.json`, `backtest_report.json`.

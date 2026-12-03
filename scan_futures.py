@@ -112,11 +112,23 @@ RSI_OVERSOLD = 5.0
 RSI_OVERBOUGHT = 85.0
 BB_PERIOD = 20
 BB_STD = 2.0
-CANDLE_LIMIT = 200            # enough history for indicators
+# Only one klines request is made per symbol: the 4h series is aggregated from
+# the 15m candles. 499 candles = ~124 hours, enough for 31 complete 4h candles.
+# Staying at 499 keeps the Binance klines weight at 2 instead of 5 at 500.
+SCAN_TIMEFRAME = "15m"
+CANDLE_LIMIT = 499            # 100-500 candles => weight 2
 
-SCAN_INTERVAL = 60            # seconds between full scans
-CONCURRENCY = 8               # parallel symbol requests
+# Signals only change when a 15m candle closes, so a fast loop mostly repeats
+# identical requests. Five minutes keeps entries responsive without the load.
+SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "300"))
+CONCURRENCY = int(os.getenv("CONCURRENCY", "12"))
 COOLDOWN_MINUTES = 240        # suppress repeat alerts for same symbol+direction
+
+# Background position monitor. Exchange-side TP/SL brackets still protect the
+# position when this is disabled; only the extra close alerts are lost.
+MONITOR_ENABLED = os.getenv("MONITOR_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+MONITOR_INTERVAL = int(os.getenv("MONITOR_INTERVAL", "60"))  # seconds per check
+LOG_ALL_COINS = os.getenv("LOG_ALL_COINS", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 QUOTES = {"USDT", "USDC", "BTC", "USD"}   # futures quotes to include
 INCLUDE_INVERSE = True        # also scan COIN-M (inverse) futures
@@ -816,7 +828,7 @@ async def realized_pnl_since(exchange, symbol: str, since_ms: int) -> float | No
 
 
 async def monitor_positions(exchange, session: aiohttp.ClientSession,
-                            interval: float = 10.0) -> None:
+                            interval: float = 60.0) -> None:
     """Close positions at the ROE targets and alert on every close."""
     known: dict[str, dict] = {}
 
@@ -941,6 +953,11 @@ async def monitor_positions(exchange, session: aiohttp.ClientSession,
 # --------------------------------------------------------------------------- #
 TF_MS = {"1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
 
+# Shared pause so one rate-limit response slows every concurrent worker, not
+# only the coroutine that received it.
+RATE_LIMIT_UNTIL = 0.0
+RATE_LIMIT_HINTS = ("429", "418", "too many", "rate limit", "banned", "-1003")
+
 
 def timeframe_ms(exchange, tf: str) -> int:
     try:
@@ -949,16 +966,56 @@ def timeframe_ms(exchange, tf: str) -> int:
         return TF_MS.get(tf, 900_000)
 
 
+def note_rate_limit(delay: float) -> None:
+    global RATE_LIMIT_UNTIL
+    RATE_LIMIT_UNTIL = max(RATE_LIMIT_UNTIL, time.monotonic() + delay)
+
+
+async def wait_for_rate_limit() -> None:
+    while True:
+        wait = RATE_LIMIT_UNTIL - time.monotonic()
+        if wait <= 0:
+            return
+        await asyncio.sleep(min(wait, 5))
+
+
+def aggregate_ohlcv(df: pd.DataFrame, base_tf: str, target_tf: str) -> pd.DataFrame | None:
+    """Build a higher timeframe from complete base-timeframe candles."""
+    base_ms = TF_MS.get(base_tf)
+    target_ms = TF_MS.get(target_tf)
+    if not base_ms or not target_ms or target_ms <= base_ms or target_ms % base_ms:
+        return None
+    factor = target_ms // base_ms
+    work = df.copy()
+    work["bucket"] = (work["ts"].astype("int64") // target_ms) * target_ms
+    counts = work.groupby("bucket")["ts"].count()
+    complete = counts[counts == factor].index
+    work = work[work["bucket"].isin(complete)]
+    if work.empty:
+        return None
+    agg = work.groupby("bucket", sort=True).agg(
+        open=("open", "first"),
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        volume=("volume", "sum"),
+    )
+    agg = agg.reset_index().rename(columns={"bucket": "ts"})
+    return agg[["ts", "open", "high", "low", "close", "volume"]]
+
+
 def to_frame(rows: list) -> pd.DataFrame:
     df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
     df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
     return df.set_index("ts")
 
 
-async def fetch_ohlcv(exchange, symbol: str, tf: str) -> pd.DataFrame | None:
+async def fetch_ohlcv(exchange, symbol: str, tf: str,
+                      limit: int = CANDLE_LIMIT) -> pd.DataFrame | None:
     for attempt in range(3):
+        await wait_for_rate_limit()
         try:
-            rows = await exchange.fetch_ohlcv(symbol, tf, limit=CANDLE_LIMIT)
+            rows = await exchange.fetch_ohlcv(symbol, tf, limit=limit)
             if not rows:
                 return None
             # Drop the still-forming candle: never signal on incomplete data.
@@ -968,6 +1025,12 @@ async def fetch_ohlcv(exchange, symbol: str, tf: str) -> pd.DataFrame | None:
                 return None
             return pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
         except Exception as exc:  # noqa: BLE001
+            message = str(exc).lower()
+            if any(hint in message for hint in RATE_LIMIT_HINTS):
+                delay = 30.0 * (attempt + 1)
+                note_rate_limit(delay)
+                log(f"[WARN] Binance rate limit on {symbol} {tf}; "
+                    f"pausing requests for {delay:g}s")
             if attempt == 2:
                 log(f"[WARN] {symbol} {tf}: {type(exc).__name__}: {exc}")
                 return None
@@ -977,12 +1040,22 @@ async def fetch_ohlcv(exchange, symbol: str, tf: str) -> pd.DataFrame | None:
 
 async def scan_symbol(exchange, session, symbol, state, sem, now, trader=None) -> None:
     async with sem:
+        base = await fetch_ohlcv(exchange, symbol, SCAN_TIMEFRAME)
+        if base is None:
+            return
+
+        frames = {SCAN_TIMEFRAME: base}
+        for tf in TIMEFRAMES:
+            if tf == SCAN_TIMEFRAME:
+                continue
+            derived = aggregate_ohlcv(base, SCAN_TIMEFRAME, tf)
+            if derived is None or derived.empty:
+                return
+            frames[tf] = derived
+
         signals = {}
         for tf in TIMEFRAMES:
-            df = await fetch_ohlcv(exchange, symbol, tf)
-            if df is None:
-                return
-            sig = timeframe_signal(df, tf)
+            sig = timeframe_signal(frames[tf], tf)
             if sig is None:
                 return
             signals[tf] = sig
@@ -1063,11 +1136,12 @@ def update_coin_list_file(pairs: list[tuple]) -> None:
 
 
 def log_scanning_coins(pairs: list[tuple]) -> None:
-    """Record every coin included in this scan into scanning_logs.txt."""
+    """Record the scan universe; per-symbol lines are opt-in via LOG_ALL_COINS."""
     symbols = sorted({s for _, s in pairs})
-    log(f"[INFO] Coins in this scan ({len(symbols)}):")
-    for symbol in symbols:
-        log(f"  {symbol}")
+    log(f"[INFO] Coins in this scan: {len(symbols)}")
+    if LOG_ALL_COINS:
+        for symbol in symbols:
+            log(f"  {symbol}")
 
 
 async def write_coin_list() -> None:
@@ -1091,19 +1165,23 @@ async def run(once: bool = False, allowed: set[str] | None = None) -> None:
                 allowed = refreshed
             pairs = [(ex, s) for ex, s in pairs if symbol_matches(s, allowed)]
         log_scanning_coins(pairs)
-        log(f"[INFO] Scanning {len(pairs)} futures symbols on {', '.join(TIMEFRAMES)}")
+        log(f"[INFO] Scanning {len(pairs)} futures symbols on {', '.join(TIMEFRAMES)} "
+            f"(one {SCAN_TIMEFRAME} request each; higher timeframes derived), "
+            f"every {SCAN_INTERVAL}s, concurrency {CONCURRENCY}")
 
         state = load_state()
         sem = asyncio.Semaphore(CONCURRENCY)
         trader = next((ex for ex in exchanges if ex.id == "binanceusdm"), None)
 
         async with aiohttp.ClientSession() as session:
-            if trading_active() and trader is not None:
+            if trading_active() and trader is not None and MONITOR_ENABLED:
                 monitor_task = asyncio.create_task(
-                    monitor_positions(trader, session))
-                log(f"[INFO] Position monitor: ON — checking every 10s, "
+                    monitor_positions(trader, session, interval=MONITOR_INTERVAL))
+                log(f"[INFO] Position monitor: ON — checking every {MONITOR_INTERVAL}s, "
                     f"closing at +{TAKE_PROFIT_ROE_PCT:g}% / "
                     f"-{STOP_LOSS_MARGIN_PCT:g}% ROE")
+            elif trading_active() and trader is not None:
+                log("[INFO] Position monitor: OFF — exchange TP/SL brackets remain active")
 
             while True:
                 now = time.time()
