@@ -56,11 +56,16 @@ Order handling:
   even the limit size is too large (for example `MEME/USDT`).
 - New entries stop at `MAX_OPEN_POSITIONS` or `MAX_TOTAL_MARGIN_PCT`, otherwise a
   burst of signals could use the entire balance at once.
-- Take-profit and stop-loss are placed as exchange-side `TAKE_PROFIT_MARKET` /
-  `STOP_MARKET` orders with `closePosition=true`, so they trigger even while the
-  scanner sleeps and are not limited by the market-order quantity cap.
+- Take-profit is placed as an exchange-side **reduce-only LIMIT** order at the
+  target price, so it can only fill at the target or better. A marketable
+  `TAKE_PROFIT_MARKET` can slip through a thin order book and turn a +5% ROE
+  target into a loss.
+- Stop-loss is placed as a close-all `STOP_MARKET` order, so it triggers even
+  while the scanner sleeps and is not limited by the market-order quantity cap.
 - If the symbol already has an open position, no new entry is made.
-- If a bracket order cannot be placed, the position is flattened immediately.
+- If the stop-loss cannot be placed, the position is flattened immediately. If
+  only the TP limit fails, the stop-loss remains and the monitor handles the
+  +5% ROE exit.
 - Live mode never places orders unless `ALLOW_LIVE_TRADING=true`.
 
 ### Position monitor
@@ -70,10 +75,10 @@ A background task checks all open positions every **60 seconds**
 
 - Closes at **+5% ROE** (`TAKE_PROFIT_ROE_PCT`) or **-100% of margin**
   (`STOP_LOSS_MARGIN_PCT`) even if the exchange bracket does not fire.
-- Cancels leftover TP/SL algo orders, then flattens the position in
+- Cancels leftover TP limit and SL algo orders, then flattens the position in
   market-order chunks that respect the symbol's maximum.
 - Also detects positions closed by the exchange bracket or by hand and reports
-  them.
+  them using the actual average fill price from the closing trades.
 - Sends a Telegram close alert with entry, exit, PnL, ROE, margin, and the close
   reason. Telegram is still **not** sent for skipped signals (cap reached,
   position already open, COIN-M, order failure). When trading is disabled the
