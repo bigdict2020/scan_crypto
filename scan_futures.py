@@ -13,6 +13,12 @@ Run:
     python scan_futures.py            # loop forever, scanning every SCAN_INTERVAL seconds
     python scan_futures.py --once     # single scan then exit (handy for cron)
     python scan_futures.py --from-file  # only scan symbols in future_coins.txt
+    python scan_futures.py --live       # use LIVE Binance instead of Demo Trading
+
+When a signal fires, the bot opens an isolated position on the selected
+environment (demo by default): margin = MARGIN_PCT% of balance, take profit at
++TAKE_PROFIT_ROE_PCT% of the margin, stop loss at -STOP_LOSS_MARGIN_PCT% of the
+margin. Existing positions are never re-entered. Telegram alerts on entry.
 
 Backtest:
     python scan_futures.py --backtest --bars 2000
@@ -88,10 +94,21 @@ load_env_file()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
+# Binance environment: "demo" or "live". Legacy BINANCE_TESTNET is still honored.
+BINANCE_MODE = os.getenv("BINANCE_MODE", "").strip().lower()
+if BINANCE_MODE not in {"demo", "live"}:
+    _legacy_testnet = os.getenv("BINANCE_TESTNET", "true").strip().lower() in {"1", "true", "yes", "on"}
+    BINANCE_MODE = "demo" if _legacy_testnet else "live"
+
+BINANCE_DEMO_API_KEY = os.getenv("BINANCE_DEMO_API_KEY", "") or os.getenv("BINANCE_API_KEY", "")
+BINANCE_DEMO_API_SECRET = os.getenv("BINANCE_DEMO_API_SECRET", "") or os.getenv("BINANCE_API_SECRET", "")
+BINANCE_LIVE_API_KEY = os.getenv("BINANCE_LIVE_API_KEY", "")
+BINANCE_LIVE_API_SECRET = os.getenv("BINANCE_LIVE_API_SECRET", "")
+
 TIMEFRAMES = ["15m", "4h"]
 SIGNAL_MODE = "either"        # "both" | "either" | "trend"
 RSI_PERIOD = 14
-RSI_OVERSOLD = 15.0
+RSI_OVERSOLD = 5.0
 RSI_OVERBOUGHT = 85.0
 BB_PERIOD = 20
 BB_STD = 2.0
@@ -103,6 +120,41 @@ COOLDOWN_MINUTES = 240        # suppress repeat alerts for same symbol+direction
 
 QUOTES = {"USDT", "USDC", "BTC", "USD"}   # futures quotes to include
 INCLUDE_INVERSE = True        # also scan COIN-M (inverse) futures
+# Defaults to Binance Demo Trading. Set BINANCE_MODE=live in .env or pass
+# --live on the command line to use the live market and LIVE credentials.
+USE_TESTNET = BINANCE_MODE == "demo"
+
+# --- Trading on the selected Binance environment --------------------------- #
+# When a signal fires, open an isolated market position:
+#   margin       = MARGIN_PCT % of the current quote balance
+#   take profit  = +TAKE_PROFIT_ROE_PCT % of the margin (ROE)
+#   stop loss    = -STOP_LOSS_MARGIN_PCT % of the margin (100 = lose the margin)
+# Only USDT-margined linear contracts are traded. Live trading stays OFF
+# unless ALLOW_LIVE_TRADING=true, so demo is the safe default.
+TRADING_ENABLED = os.getenv("TRADING_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+ALLOW_LIVE_TRADING = os.getenv("ALLOW_LIVE_TRADING", "false").strip().lower() in {"1", "true", "yes", "on"}
+MARGIN_PCT = float(os.getenv("MARGIN_PCT", "3"))                      # % of balance as margin
+LEVERAGE = int(os.getenv("LEVERAGE", "20"))
+TAKE_PROFIT_ROE_PCT = float(os.getenv("TAKE_PROFIT_ROE_PCT", "5"))    # +5% of margin
+STOP_LOSS_MARGIN_PCT = float(os.getenv("STOP_LOSS_MARGIN_PCT", "100"))  # -100% of margin
+TRADING_QUOTE = os.getenv("TRADING_QUOTE", "USDT").strip().upper()
+# Portfolio safety caps. Set either to 0 to disable that cap.
+MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "10"))
+MAX_TOTAL_MARGIN_PCT = float(os.getenv("MAX_TOTAL_MARGIN_PCT", "30"))  # % of balance in use
+
+
+def trading_active() -> bool:
+    """True when the bot is allowed to place orders in the current environment."""
+    if not TRADING_ENABLED:
+        return False
+    return USE_TESTNET or ALLOW_LIVE_TRADING
+
+
+def active_credentials() -> tuple[str, str]:
+    """Return the API key/secret for the currently selected environment."""
+    if USE_TESTNET:
+        return BINANCE_DEMO_API_KEY, BINANCE_DEMO_API_SECRET
+    return BINANCE_LIVE_API_KEY, BINANCE_LIVE_API_SECRET
 
 STATE_FILE = Path(__file__).with_name("state.json")
 
@@ -150,6 +202,9 @@ def wilder_rsi(closes: np.ndarray, period: int = 14) -> np.ndarray:
 
     rs = np.divide(avg_gain, avg_loss, out=np.zeros_like(avg_gain), where=avg_loss != 0)
     out = 100.0 - 100.0 / (1.0 + rs)
+    # No losses in the window means RSI is 100, not the rs=0 result of 0.
+    # A completely flat window is treated as neutral (50).
+    out = np.where(avg_loss == 0, np.where(avg_gain == 0, 50.0, 100.0), out)
     out[:period] = np.nan
     return out
 
@@ -227,9 +282,19 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
+    data = json.dumps(state)
     tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state))
-    tmp.replace(STATE_FILE)
+    tmp.write_text(data)
+    try:
+        tmp.replace(STATE_FILE)
+    except OSError:
+        # STATE_FILE is a bind-mounted file in Docker, so rename over it can
+        # fail with EBUSY. Write in place instead.
+        STATE_FILE.write_text(data)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def can_alert(state: dict, symbol: str, direction: str, now: float) -> bool:
@@ -278,6 +343,600 @@ async def send_telegram(session: aiohttp.ClientSession, text: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# TRADING                                                                      #
+# --------------------------------------------------------------------------- #
+def bracket_prices(direction: str, entry: float, leverage: int) -> tuple[float, float]:
+    """Return (take_profit, stop_loss) prices from the ROE / margin targets."""
+    tp_move = (TAKE_PROFIT_ROE_PCT / 100.0) / leverage
+    sl_move = (STOP_LOSS_MARGIN_PCT / 100.0) / leverage
+    if direction == "BUY":
+        return entry * (1 + tp_move), entry * (1 - sl_move)
+    return entry * (1 - tp_move), entry * (1 + sl_move)
+
+
+def format_trade_alert(symbol: str, direction: str, trade: dict, signals: dict) -> str:
+    icon = "🟢" if direction == "BUY" else "🔴"
+    side = "LONG" if direction == "BUY" else "SHORT"
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    key = direction.lower()
+    triggered = [tf for tf in TIMEFRAMES if tf in signals and signals[tf].get(key)]
+    if not triggered:
+        triggered = [tf for tf in TIMEFRAMES if tf in signals]
+    lines = [
+        f"{icon} {side} OPENED — {symbol}",
+        f"Time: {ts}",
+        f"Account: {'DEMO TRADING' if USE_TESTNET else 'LIVE'}",
+        f"Entry: {trade['entry']:.6g}  Qty: {trade['amount']:g}",
+        f"Margin: {trade['margin']:.2f} {TRADING_QUOTE} "
+        f"({MARGIN_PCT:.1f}% of {trade['balance']:.2f})",
+        f"Leverage: {trade['leverage']}x isolated  "
+        f"Notional: {trade['notional']:.2f} {TRADING_QUOTE}",
+        f"Take profit: {trade['tp']:.6g} (+{TAKE_PROFIT_ROE_PCT:g}% ROE)",
+        f"Stop loss: {trade['sl']:.6g} (-{STOP_LOSS_MARGIN_PCT:g}% of margin)",
+        f"Rule: RSI({RSI_PERIOD}) + BB({BB_PERIOD},{BB_STD}) on "
+        f"{' & '.join(triggered)} ({SIGNAL_MODE})",
+        "",
+    ]
+    for tf in triggered:
+        s = signals[tf]
+        lines.append(f"[{tf}] price={s['price']:.6g}  RSI={s['rsi']:.1f}")
+    return "\n".join(lines)
+
+
+def format_close_alert(symbol: str, position: dict, pnl: float, roe: float,
+                       reason: str) -> str:
+    side = "LONG" if (position.get("side") or "").lower() == "long" else "SHORT"
+    icon = "✅" if pnl >= 0 else "❌"
+    entry = float(position.get("entryPrice") or 0)
+    exit_price = float(position.get("markPrice") or position.get("lastPrice") or 0)
+    margin = float(position.get("initialMargin") or 0)
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    result = "PROFIT" if pnl >= 0 else "LOSS"
+    return "\n".join([
+        f"{icon} {side} CLOSED ({result}) — {symbol}",
+        f"Time: {ts}",
+        f"Account: {'DEMO TRADING' if USE_TESTNET else 'LIVE'}",
+        f"Entry: {entry:.6g}  Exit: {exit_price:.6g}",
+        f"PnL: {pnl:+.2f} {TRADING_QUOTE} ({roe:+.2f}% ROE)",
+        f"Margin: {margin:.2f} {TRADING_QUOTE}",
+        f"Reason: {reason}",
+    ])
+
+
+async def fetch_quote_balance(exchange) -> float:
+    balance = await exchange.fetch_balance()
+    return float((balance.get(TRADING_QUOTE) or {}).get("total") or 0.0)
+
+
+def market_filter_value(market: dict, filter_type: str, key: str) -> float:
+    for f in (market.get("info") or {}).get("filters") or []:
+        if f.get("filterType") != filter_type:
+            continue
+        try:
+            return float(f.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
+async def max_leverage_for(exchange, symbol: str, cap: int) -> int | None:
+    """Return the highest leverage the symbol supports, capped at `cap`."""
+    try:
+        tiers = await exchange.fetch_leverage_tiers([symbol])
+    except Exception:  # noqa: BLE001
+        return None
+    values = [float(t.get("maxLeverage") or 0) for t in (tiers.get(symbol) or [])]
+    values = [v for v in values if v > 0]
+    if not values:
+        return None
+    return max(1, min(cap, int(max(values))))
+
+
+async def cancel_algo_orders(exchange, symbol: str) -> None:
+    """Remove leftover TP/SL algo orders for a symbol (safe when flat)."""
+    if exchange.id != "binanceusdm" or not hasattr(exchange, "fapiPrivateGetOpenAlgoOrders"):
+        return
+    market = exchange.markets.get(symbol) or {}
+    symbol_id = market.get("id")
+    if not symbol_id:
+        return
+    try:
+        orders = await exchange.fapiPrivateGetOpenAlgoOrders({"symbol": symbol_id})
+    except Exception:  # noqa: BLE001
+        return
+    for order in orders:
+        algo_id = order.get("algoId")
+        if not algo_id:
+            continue
+        try:
+            await exchange.fapiPrivateDeleteAlgoOrder({"algoId": algo_id})
+        except Exception as exc:  # noqa: BLE001
+            log(f"[WARN] {symbol}: could not cancel algo order {algo_id}: {exc}")
+
+
+async def close_position_market(exchange, symbol: str, side: str, amount: float) -> None:
+    """Flatten a position in chunks that respect the market-order max.
+
+    The true remaining size is re-read before every chunk, so partial fills,
+    concurrent closes, and close-all TP/SL orders cannot desync the loop.
+    """
+    market = exchange.markets.get(symbol) or {}
+    max_qty = market_filter_value(market, "MARKET_LOT_SIZE", "maxQty")
+    close_side = "sell" if side == "buy" else "buy"
+    last_error: Exception | None = None
+
+    for _ in range(20):
+        live = [p for p in await exchange.fetch_positions([symbol])
+                if p.get("symbol") == symbol
+                and abs(float(p.get("contracts") or 0)) > 0]
+        if not live:
+            return
+        remaining = abs(float(live[0].get("contracts") or 0))
+        if remaining <= 0:
+            return
+        chunk = min(remaining, max_qty) if max_qty > 0 else remaining
+        try:
+            chunk = float(exchange.amount_to_precision(symbol, chunk))
+        except Exception:  # noqa: BLE001
+            chunk = float(chunk)
+        if chunk <= 0:
+            raise RuntimeError(
+                f"cannot close {symbol}: remaining {remaining} is below the step size")
+        try:
+            await exchange.create_order(symbol, "market", close_side, chunk, None,
+                                        {"reduceOnly": True})
+            last_error = None
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            # Close-all TP/SL orders can make the exchange reject reduce-only
+            # orders; remove them and retry with a fresh position snapshot.
+            await cancel_algo_orders(exchange, symbol)
+        await asyncio.sleep(0.2)
+
+    live = [p for p in await exchange.fetch_positions([symbol])
+            if p.get("symbol") == symbol
+            and abs(float(p.get("contracts") or 0)) > 0]
+    if live:
+        detail = (f": {type(last_error).__name__}: {last_error}"
+                  if last_error else "")
+        raise RuntimeError(
+            f"{symbol}: position still open after close attempts{detail}")
+
+
+# Serializes the check-then-open sequence so concurrent signals cannot exceed
+# MAX_OPEN_POSITIONS / MAX_TOTAL_MARGIN_PCT.
+TRADE_LOCK = asyncio.Lock()
+
+
+async def open_position(exchange, symbol: str, direction: str, ref_price: float) -> dict:
+    async with TRADE_LOCK:
+        return await _open_position(exchange, symbol, direction, ref_price)
+
+
+async def _open_position(exchange, symbol: str, direction: str, ref_price: float) -> dict:
+    """Open an isolated market position with exchange-side TP and SL orders.
+
+    Returns {"status": "opened"|"exists"|"skipped"|"failed", ...}.
+    """
+    market = exchange.markets.get(symbol) or {}
+    if market.get("quote") != TRADING_QUOTE:
+        return {"status": "skipped",
+                "detail": f"only {TRADING_QUOTE}-margined contracts are traded"}
+
+    try:
+        positions = await exchange.fetch_positions()
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "failed", "detail": f"position check failed: {exc}"}
+
+    def is_open(p: dict) -> bool:
+        return abs(float(p.get("contracts") or 0)) > 0
+
+    if any(p.get("symbol") == symbol and is_open(p) for p in positions):
+        return {"status": "exists", "detail": "position already open"}
+
+    open_positions = [p for p in positions if is_open(p)]
+    if MAX_OPEN_POSITIONS > 0 and len(open_positions) >= MAX_OPEN_POSITIONS:
+        return {"status": "skipped",
+                "detail": f"max open positions ({MAX_OPEN_POSITIONS}) reached"}
+
+    # We only get here when flat, so any leftover TP/SL orders are stale.
+    await cancel_algo_orders(exchange, symbol)
+
+    try:
+        balance = await fetch_quote_balance(exchange)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "failed", "detail": f"balance check failed: {exc}"}
+
+    margin = balance * MARGIN_PCT / 100.0
+    if margin <= 0:
+        return {"status": "failed", "detail": f"no {TRADING_QUOTE} balance"}
+
+    used_margin = 0.0
+    for p in open_positions:
+        initial = float(p.get("initialMargin") or 0)
+        if initial <= 0:
+            initial = abs(float(p.get("notional") or 0)) / max(1, LEVERAGE)
+        used_margin += initial
+    if MAX_TOTAL_MARGIN_PCT > 0 and \
+            used_margin + margin > balance * MAX_TOTAL_MARGIN_PCT / 100.0:
+        return {"status": "skipped",
+                "detail": f"total margin cap ({MAX_TOTAL_MARGIN_PCT:g}% of balance) reached"}
+
+    try:
+        try:
+            await exchange.set_margin_mode("isolated", symbol)
+        except Exception:  # already isolated, or cannot change with an open position
+            pass
+        leverage = LEVERAGE
+        # Use the configured leverage when the symbol supports it, otherwise
+        # fall back to that symbol's own maximum allowed leverage.
+        symbol_max = await max_leverage_for(exchange, symbol, LEVERAGE)
+        if symbol_max and symbol_max < leverage:
+            leverage = symbol_max
+        try:
+            await exchange.set_leverage(leverage, symbol)
+        except Exception:  # symbol caps leverage lower than configured
+            fallback = await max_leverage_for(exchange, symbol, LEVERAGE)
+            if not fallback:
+                raise
+            leverage = fallback
+            await exchange.set_leverage(leverage, symbol)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "failed",
+                "detail": f"leverage setup failed: {type(exc).__name__}: {exc}"}
+
+    notional = margin * leverage
+    # Size from the live price, not the (possibly minutes-old) signal candle.
+    try:
+        fresh = await exchange.fetch_ticker(symbol)
+        ref_price = float(fresh.get("last") or fresh.get("mark") or ref_price)
+    except Exception:  # noqa: BLE001
+        pass
+    target_amount = notional / ref_price
+    try:
+        target_amount = float(exchange.amount_to_precision(symbol, target_amount))
+    except Exception:  # noqa: BLE001
+        target_amount = float(target_amount)
+
+    limits = market.get("limits") or {}
+    min_amount = (limits.get("amount") or {}).get("min")
+    min_cost = (limits.get("cost") or {}).get("min")
+    market_max = market_filter_value(market, "MARKET_LOT_SIZE", "maxQty")
+    limit_max = market_filter_value(market, "LOT_SIZE", "maxQty")
+    lot_min = market_filter_value(market, "MARKET_LOT_SIZE", "minQty")
+    if lot_min > 0:
+        min_amount = lot_min if min_amount is None else max(float(min_amount), lot_min)
+    if market_max <= 0:
+        market_max = target_amount
+    if limit_max <= 0:
+        limit_max = target_amount
+
+    if target_amount <= 0 or \
+            (min_amount is not None and target_amount < float(min_amount)) or \
+            (min_cost and target_amount * ref_price < float(min_cost)):
+        return {"status": "skipped",
+                "detail": f"order too small (notional {target_amount * ref_price:.2f} < min {min_cost})"}
+
+    side = "buy" if direction == "BUY" else "sell"
+    orders = []
+    remaining = target_amount
+
+    def qty(value: float) -> float:
+        try:
+            return float(exchange.amount_to_precision(symbol, value))
+        except Exception:  # noqa: BLE001
+            return float(value)
+
+    async def market_chunks(left: float) -> float:
+        while left > 0:
+            chunk = qty(min(left, market_max))
+            if chunk <= 0:
+                break
+            orders.append(await exchange.create_order(symbol, "market", side, chunk))
+            left = qty(left - chunk)
+        return left
+
+    try:
+        if target_amount <= market_max:
+            orders.append(await exchange.create_order(symbol, "market", side, target_amount))
+        else:
+            # The per-order market max is too small for the 3% position. Limit
+            # orders allow a much larger quantity, so cross the book with IOC.
+            while remaining > 0:
+                chunk = qty(min(remaining, limit_max))
+                if chunk <= 0:
+                    break
+                try:
+                    book = await exchange.fetch_order_book(symbol, 5)
+                    if side == "buy":
+                        best = float(book["asks"][0][0]) if book.get("asks") else ref_price
+                        price = best * 1.002
+                    else:
+                        best = float(book["bids"][0][0]) if book.get("bids") else ref_price
+                        price = best * 0.998
+                    price = exchange.price_to_precision(symbol, price)
+                    order = await exchange.create_order(
+                        symbol, "limit", side, chunk, price,
+                        {"timeInForce": "IOC"},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[WARN] {symbol}: marketable limit entry failed "
+                        f"({type(exc).__name__}: {exc}); splitting market orders")
+                    break
+                orders.append(order)
+                filled = float(order.get("filled") or 0)
+                if filled <= 0:
+                    break
+                remaining = qty(remaining - min(filled, remaining))
+
+            if remaining > 0:
+                remaining = await market_chunks(remaining)
+                if remaining > 0:
+                    return {"status": "failed",
+                            "detail": f"could not fill full position (short by {remaining:g})"}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "failed",
+                "detail": f"entry order failed: {type(exc).__name__}: {exc}"}
+
+    # Read the real fill from the position so TP/SL are based on actual entry.
+    live = []
+    for attempt in range(3):
+        try:
+            live = [p for p in await exchange.fetch_positions([symbol])
+                    if p.get("symbol") == symbol and abs(float(p.get("contracts") or 0)) > 0]
+        except Exception as exc:  # noqa: BLE001
+            log(f"[WARN] {symbol}: could not read filled position: {exc}")
+        if live:
+            break
+        await asyncio.sleep(0.5)
+    if not live:
+        return {"status": "failed", "detail": "entry order did not fill"}
+
+    entry = float(live[0].get("entryPrice") or ref_price)
+    amount = abs(float(live[0].get("contracts") or target_amount))
+    actual_margin = amount * entry / max(1, leverage)
+
+    try:
+        ticker = await exchange.fetch_ticker(symbol)
+        mark = float(ticker.get("last") or ticker.get("mark") or entry)
+    except Exception:  # noqa: BLE001
+        mark = entry
+
+    tp, sl = bracket_prices(direction, entry, leverage)
+    trade = {
+        "entry": entry,
+        "amount": amount,
+        "margin": actual_margin,
+        "balance": balance,
+        "notional": amount * entry,
+        "leverage": leverage,
+        "tp": tp,
+        "sl": sl,
+        "order_id": orders[0].get("id") if orders else None,
+    }
+
+    close_side = "sell" if side == "buy" else "buy"
+    for label, order_type, price in (("TP", "TAKE_PROFIT_MARKET", tp),
+                                     ("SL", "STOP_MARKET", sl)):
+        for attempt in range(2):
+            try:
+                stop_price = exchange.price_to_precision(symbol, price)
+                trigger_key = "takeProfitPrice" if label == "TP" else "stopLossPrice"
+                await exchange.create_order(
+                    symbol, order_type, close_side, None, None,
+                    {trigger_key: stop_price, "closePosition": True,
+                     "workingType": "MARK_PRICE"},
+                )
+                trade[f"{label.lower()}_order"] = "placed"
+                if label == "TP":
+                    trade["tp"] = float(stop_price)
+                else:
+                    trade["sl"] = float(stop_price)
+                break
+            except Exception as exc:  # noqa: BLE001
+                message = str(exc).lower()
+                # Price already moved past the target: move the TP just beyond
+                # the current book so a managed bracket is still placed.
+                if label == "TP" and attempt == 0 and "immediately trigger" in message:
+                    try:
+                        book = await exchange.fetch_order_book(symbol, 5)
+                        if side == "buy" and book.get("asks"):
+                            price = float(book["asks"][0][0]) * 1.001
+                        elif side == "sell" and book.get("bids"):
+                            price = float(book["bids"][0][0]) * 0.999
+                        else:
+                            raise ValueError("empty book")
+                    except Exception:  # noqa: BLE001
+                        price = mark * (1.005 if side == "buy" else 0.995)
+                    log(f"[WARN] {symbol}: TP already past, moving it to "
+                        f"{price:.8g} (entry {entry:.8g}, mark {mark:.8g})")
+                    continue
+                trade[f"{label.lower()}_order"] = "failed"
+                log(f"[WARN] {symbol}: could not place {label} order: "
+                    f"{type(exc).__name__}: {exc}")
+                # Never leave an unprotected position: flatten and report it.
+                try:
+                    await close_position_market(exchange, symbol, side, amount)
+                    await cancel_algo_orders(exchange, symbol)
+                    detail = f"{label} order failed, position closed: {exc}"
+                except Exception as close_exc:  # noqa: BLE001
+                    detail = f"{label} order failed and close failed: {close_exc}"
+                return {"status": "failed", "detail": detail}
+
+    return {"status": "opened", "trade": trade}
+
+
+def position_roe(position: dict) -> float | None:
+    """Return the position's return on margin (%) from entry and mark price."""
+    side = position.get("side")
+    try:
+        entry = float(position.get("entryPrice") or 0)
+        mark = float(position.get("markPrice") or position.get("lastPrice") or 0)
+        if mark <= 0:
+            mark = float((position.get("info") or {}).get("markPrice") or 0)
+        leverage = float(position.get("leverage") or LEVERAGE)
+        if entry > 0 and mark > 0 and leverage > 0:
+            move = (mark - entry) / entry
+            if side == "short":
+                move = -move
+            return move * leverage * 100.0
+        margin = float(position.get("initialMargin") or 0)
+        pnl = float(position.get("unrealizedPnl") or 0)
+        if margin > 0:
+            return pnl / margin * 100.0
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+async def realized_pnl_since(exchange, symbol: str, since_ms: int) -> float | None:
+    """Net realized income for a symbol since a timestamp (PnL + fees)."""
+    if exchange.id != "binanceusdm" or not hasattr(exchange, "fapiPrivateGetIncome"):
+        return None
+    market_id = (exchange.markets.get(symbol) or {}).get("id")
+    if not market_id:
+        return None
+    try:
+        rows = await exchange.fapiPrivateGetIncome({
+            "symbol": market_id,
+            "startTime": int(since_ms),
+            "limit": 100,
+        })
+    except Exception:  # noqa: BLE001
+        return None
+    if not rows:
+        return None
+    total = 0.0
+    for row in rows:
+        try:
+            total += float(row.get("income") or 0)
+        except (TypeError, ValueError):
+            pass
+    return total
+
+
+async def monitor_positions(exchange, session: aiohttp.ClientSession,
+                            interval: float = 10.0) -> None:
+    """Close positions at the ROE targets and alert on every close."""
+    known: dict[str, dict] = {}
+
+    while True:
+        now_ms = int(time.time() * 1000)
+        try:
+            positions = await exchange.fetch_positions()
+        except Exception as exc:  # noqa: BLE001
+            log(f"[WARN] position monitor: {type(exc).__name__}: {exc}")
+            await asyncio.sleep(interval)
+            continue
+
+        current: dict[str, dict] = {}
+        for position in positions:
+            try:
+                contracts = abs(float(position.get("contracts") or 0))
+            except (TypeError, ValueError):
+                continue
+            if contracts <= 0:
+                continue
+            snapshot = dict(position)
+            snapshot["_seen_ms"] = now_ms
+            current[position["symbol"]] = snapshot
+
+        # A position that was open last pass but is gone now was closed by the
+        # exchange bracket or manually. Send a close alert for it too.
+        for symbol, old in list(known.items()):
+            if symbol in current:
+                continue
+            try:
+                still_open = [p for p in await exchange.fetch_positions([symbol])
+                              if p.get("symbol") == symbol
+                              and abs(float(p.get("contracts") or 0)) > 0]
+            except Exception:  # noqa: BLE001
+                continue
+            if still_open:
+                continue
+            pnl = await realized_pnl_since(
+                exchange, symbol, int(old.get("_seen_ms", now_ms - 60_000)))
+            if pnl is None:
+                pnl = float(old.get("unrealizedPnl") or 0)
+            margin = float(old.get("initialMargin") or 0)
+            roe = pnl / margin * 100.0 if margin > 0 else (position_roe(old) or 0.0)
+            alert_position = dict(old)
+            try:
+                ticker = await exchange.fetch_ticker(symbol)
+                alert_position["markPrice"] = float(
+                    ticker.get("last") or ticker.get("mark")
+                    or alert_position.get("markPrice") or 0)
+            except Exception:  # noqa: BLE001
+                pass
+            await cancel_algo_orders(exchange, symbol)
+            await send_telegram(session, format_close_alert(
+                symbol, alert_position, pnl, roe, "TP/SL or external close"))
+            log(f"[CLOSE] {symbol}: closed externally at {roe:+.2f}% ROE")
+            known.pop(symbol, None)
+
+        for symbol, position in current.items():
+            known[symbol] = position
+
+        for position in list(current.values()):
+            roe = position_roe(position)
+            if roe is None:
+                continue
+            if roe < TAKE_PROFIT_ROE_PCT and roe > -STOP_LOSS_MARGIN_PCT:
+                continue
+
+            symbol = position["symbol"]
+            async with TRADE_LOCK:
+                # Re-read under the lock so we never close twice.
+                try:
+                    live = [p for p in await exchange.fetch_positions([symbol])
+                            if p.get("symbol") == symbol
+                            and abs(float(p.get("contracts") or 0)) > 0]
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[WARN] {symbol}: monitor re-check failed: {exc}")
+                    continue
+                if not live:
+                    known.pop(symbol, None)
+                    continue
+                current_position = live[0]
+                roe = position_roe(current_position)
+                if roe is None or (
+                        roe < TAKE_PROFIT_ROE_PCT and roe > -STOP_LOSS_MARGIN_PCT):
+                    continue
+
+                pnl = float(current_position.get("unrealizedPnl") or 0)
+                margin = float(current_position.get("initialMargin") or 0)
+                if pnl == 0 and margin > 0 and roe:
+                    pnl = margin * roe / 100.0
+                reason = (f"Take profit (+{TAKE_PROFIT_ROE_PCT:g}% ROE)"
+                          if roe >= TAKE_PROFIT_ROE_PCT
+                          else f"Stop loss (-{STOP_LOSS_MARGIN_PCT:g}% ROE)")
+                amount = abs(float(current_position.get("contracts") or 0))
+                try:
+                    # Remove close-all TP/SL orders first; they can block
+                    # reduce-only close orders on some symbols.
+                    await cancel_algo_orders(exchange, symbol)
+                    await close_position_market(
+                        exchange, symbol, current_position["side"], amount)
+                    left = [p for p in await exchange.fetch_positions([symbol])
+                            if p.get("symbol") == symbol
+                            and abs(float(p.get("contracts") or 0)) > 0]
+                    if left:
+                        log(f"[WARN] {symbol}: monitor could not fully close, "
+                            f"{left[0].get('contracts')} left")
+                        continue
+                    await send_telegram(session, format_close_alert(
+                        symbol, current_position, pnl, roe, reason))
+                    log(f"[CLOSE] {symbol}: {current_position['side']} closed at "
+                        f"ROE {roe:+.2f}% ({pnl:+.2f} {TRADING_QUOTE})")
+                    known.pop(symbol, None)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[WARN] {symbol}: monitor close failed: "
+                        f"{type(exc).__name__}: {exc}")
+
+        await asyncio.sleep(interval)
+
+
+# --------------------------------------------------------------------------- #
 # SCANNING                                                                     #
 # --------------------------------------------------------------------------- #
 TF_MS = {"1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
@@ -316,7 +975,7 @@ async def fetch_ohlcv(exchange, symbol: str, tf: str) -> pd.DataFrame | None:
     return None
 
 
-async def scan_symbol(exchange, session, symbol, state, sem, now) -> None:
+async def scan_symbol(exchange, session, symbol, state, sem, now, trader=None) -> None:
     async with sem:
         signals = {}
         for tf in TIMEFRAMES:
@@ -332,16 +991,52 @@ async def scan_symbol(exchange, session, symbol, state, sem, now) -> None:
         if direction is None or not can_alert(state, symbol, direction, now):
             return
 
+        # In trading mode, Telegram alerts are sent only for opened positions.
+        if trading_active() and trader is not None:
+            if exchange is not trader:
+                return  # COIN-M symbols are scan-only; no signal alerts
+            key = direction.lower()
+            triggered = [tf for tf in TIMEFRAMES if signals[tf].get(key)] or list(signals)
+            result = await open_position(trader, symbol, direction, signals[triggered[0]]["price"])
+            status = result["status"]
+            if status == "opened":
+                trade = result["trade"]
+                state.setdefault(symbol, {})[direction] = now
+                await send_telegram(session, format_trade_alert(symbol, direction, trade, signals))
+                log(f"[TRADE] {direction} {symbol} qty={trade['amount']:g} "
+                    f"entry={trade['entry']:.6g} margin={trade['margin']:.2f} "
+                    f"tp={trade['tp']:.6g} sl={trade['sl']:.6g}")
+            elif status == "exists":
+                log(f"[SKIP] {symbol}: {result['detail']} — no re-entry")
+            else:
+                log(f"[SKIP] {symbol}: {status}: {result['detail']}")
+            return
+
+        # Alert-only mode (trading disabled, or live without ALLOW_LIVE_TRADING).
         state.setdefault(symbol, {})[direction] = now
         await send_telegram(session, format_alert(symbol, direction, signals))
         log(f"[ALERT] {direction} {symbol}")
 
 
+def make_exchange(cls, config: dict):
+    """Create an exchange client; use Binance Demo Trading when enabled."""
+    ex = cls(config)
+    if USE_TESTNET:
+        # Futures testnet is deprecated for authenticated endpoints in ccxt;
+        # Binance Demo Trading (demo-fapi / demo-dapi) is the supported path.
+        ex.enable_demo_trading(True)
+    return ex
+
+
 async def build_exchanges() -> list:
     base = {"enableRateLimit": True, "timeout": 20000}
-    exchanges = [ccxt.binanceusdm(base)]  # USDT-M / USDC-M linear perpetuals
+    api_key, api_secret = active_credentials()
+    if api_key and api_secret:
+        base["apiKey"] = api_key
+        base["secret"] = api_secret
+    exchanges = [make_exchange(ccxt.binanceusdm, base)]  # USDT-M / USDC-M linear perpetuals
     if INCLUDE_INVERSE:
-        exchanges.append(ccxt.binancecoinm(dict(base)))  # COIN-M inverse
+        exchanges.append(make_exchange(ccxt.binancecoinm, dict(base)))  # COIN-M inverse
     return exchanges
 
 
@@ -386,6 +1081,7 @@ async def write_coin_list() -> None:
 
 async def run(once: bool = False, allowed: set[str] | None = None) -> None:
     exchanges = await build_exchanges()
+    monitor_task = None
     try:
         pairs = await collect_symbols(exchanges)
         update_coin_list_file(pairs)  # always refresh the coin list before scanning
@@ -399,12 +1095,20 @@ async def run(once: bool = False, allowed: set[str] | None = None) -> None:
 
         state = load_state()
         sem = asyncio.Semaphore(CONCURRENCY)
+        trader = next((ex for ex in exchanges if ex.id == "binanceusdm"), None)
 
         async with aiohttp.ClientSession() as session:
+            if trading_active() and trader is not None:
+                monitor_task = asyncio.create_task(
+                    monitor_positions(trader, session))
+                log(f"[INFO] Position monitor: ON — checking every 10s, "
+                    f"closing at +{TAKE_PROFIT_ROE_PCT:g}% / "
+                    f"-{STOP_LOSS_MARGIN_PCT:g}% ROE")
+
             while True:
                 now = time.time()
                 await asyncio.gather(
-                    *(scan_symbol(ex, session, sym, state, sem, now) for ex, sym in pairs)
+                    *(scan_symbol(ex, session, sym, state, sem, now, trader) for ex, sym in pairs)
                 )
                 save_state(state)
 
@@ -413,6 +1117,12 @@ async def run(once: bool = False, allowed: set[str] | None = None) -> None:
                 log(f"[INFO] Scan complete. Sleeping {SCAN_INTERVAL}s ...")
                 await asyncio.sleep(SCAN_INTERVAL)
     finally:
+        if monitor_task is not None:
+            monitor_task.cancel()
+            try:
+                await monitor_task
+            except asyncio.CancelledError:
+                pass
         await asyncio.gather(*(ex.close() for ex in exchanges))
 
 
@@ -728,9 +1438,23 @@ if __name__ == "__main__":
                         help="only scan symbols listed in future_coins.txt")
     parser.add_argument("--write-coins", action="store_true",
                         help="refresh future_coins.txt from Binance and exit")
+    parser.add_argument("--live", action="store_true",
+                        help="use LIVE Binance futures instead of TESTNET (demo)")
     args = parser.parse_args()
+    if args.live:
+        USE_TESTNET = False
+        BINANCE_MODE = "live"
     log("=" * 70)
     log(f"[INFO] STARTUP — crypto-scan @ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    log(f"[INFO] Binance mode: {'DEMO TRADING (demo.binance.com)' if USE_TESTNET else 'LIVE'}")
+    log(f"[INFO] Binance API key: {'configured' if active_credentials()[0] else 'not configured'}")
+    if trading_active():
+        log(f"[INFO] Trading: ON — margin {MARGIN_PCT:g}% of balance, {LEVERAGE}x isolated, "
+            f"TP +{TAKE_PROFIT_ROE_PCT:g}% ROE, SL -{STOP_LOSS_MARGIN_PCT:g}% of margin, "
+            f"max {MAX_OPEN_POSITIONS} positions / {MAX_TOTAL_MARGIN_PCT:g}% margin, "
+            f"{TRADING_QUOTE}-margined only")
+    else:
+        log("[INFO] Trading: OFF — alerts only")
     log("=" * 70)
     if args.write_coins:
         asyncio.run(write_coin_list())

@@ -6,12 +6,62 @@
 
 - Timeframes: **15m** and **4h**
 - Mode: `either` (a signal on either timeframe triggers an alert)
-- RSI(14): BUY when RSI ≤ **15**, SELL when RSI ≥ **85**
+- RSI(14): BUY when RSI ≤ **5**, SELL when RSI ≥ **85**
 - Bollinger Bands(20, 2): price must be at/below the lower band for BUY, at/above the upper band for SELL
 - Alert cooldown: 240 minutes per symbol per direction
 - Universe: all active Binance USDT-M/USDC-M and COIN-M perpetual futures
 
-Alerts only — the script never places orders.
+## Trading
+
+When a signal fires the bot opens an **isolated market position on the selected
+Binance environment** (demo by default) and sends a Telegram alert:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `TRADING_ENABLED` | `true` | Open positions on signals |
+| `MARGIN_PCT` | `3` | Use 3% of the current quote balance as margin |
+| `LEVERAGE` | `20` | Isolated leverage; automatically drops to the symbol's own max when lower |
+| `TAKE_PROFIT_ROE_PCT` | `5` | Close at +5% return on the margin |
+| `STOP_LOSS_MARGIN_PCT` | `100` | Close after losing 100% of the margin |
+| `TRADING_QUOTE` | `USDT` | Only USDT-margined linear contracts are traded |
+| `MAX_OPEN_POSITIONS` | `10` | Maximum number of concurrent positions (0 = unlimited) |
+| `MAX_TOTAL_MARGIN_PCT` | `30` | Maximum % of balance used as margin in total (0 = unlimited) |
+| `ALLOW_LIVE_TRADING` | `false` | Safety switch; live orders need this set to `true` |
+
+Order handling:
+
+- Position size = `balance × MARGIN_PCT% × LEVERAGE` (notional), sized from a
+  fresh ticker immediately before the order is sent.
+- A normal market order is used when the quantity fits Binance's
+  `MARKET_LOT_SIZE` maximum. Otherwise the bot sends a marketable IOC limit
+  order at the best bid/ask, or splits the entry into market-order chunks when
+  even the limit size is too large (for example `MEME/USDT`).
+- New entries stop at `MAX_OPEN_POSITIONS` or `MAX_TOTAL_MARGIN_PCT`, otherwise a
+  burst of signals could use the entire balance at once.
+- Take-profit and stop-loss are placed as exchange-side `TAKE_PROFIT_MARKET` /
+  `STOP_MARKET` orders with `closePosition=true`, so they trigger even while the
+  scanner sleeps and are not limited by the market-order quantity cap.
+- If the symbol already has an open position, no new entry is made.
+- If a bracket order cannot be placed, the position is flattened immediately.
+- Live mode never places orders unless `ALLOW_LIVE_TRADING=true`.
+
+### Position monitor
+
+A background task checks all open positions every **10 seconds**:
+
+- Closes at **+5% ROE** (`TAKE_PROFIT_ROE_PCT`) or **-100% of margin**
+  (`STOP_LOSS_MARGIN_PCT`) even if the exchange bracket does not fire.
+- Cancels leftover TP/SL algo orders, then flattens the position in
+  market-order chunks that respect the symbol's maximum.
+- Also detects positions closed by the exchange bracket or by hand and reports
+  them.
+- Sends a Telegram close alert with entry, exit, PnL, ROE, margin, and the close
+  reason. Telegram is still **not** sent for skipped signals (cap reached,
+  position already open, COIN-M, order failure). When trading is disabled the
+  bot falls back to signal-only alerts.
+
+Alerts by themselves never place orders; only the trading block above does, and
+it is limited to the configured environment.
 
 ## Setup
 
@@ -22,12 +72,20 @@ cp .env.example .env   # then fill in TELEGRAM_TOKEN and TELEGRAM_CHAT_ID
 
 `.env` is gitignored. Real environment variables override values in `.env`.
 
+By default the scanner uses **Binance Demo Trading** (`demo.binance.com`) for both USDT-M and COIN-M. Select the environment with `BINANCE_MODE=demo` or `BINANCE_MODE=live` in `.env`, or pass `--live` on the command line. Credentials are kept separate:
+
+- `BINANCE_DEMO_API_KEY` / `BINANCE_DEMO_API_SECRET` — demo trading keys
+- `BINANCE_LIVE_API_KEY` / `BINANCE_LIVE_API_SECRET` — live account keys
+
+Public market data works without keys; keys are only used for authenticated/account calls. `.env` is gitignored, so neither key set is committed.
+
 ## Run
 
 ```bash
 python scan_futures.py              # continuous scanning
 python scan_futures.py --once       # single pass
 python scan_futures.py --from-file  # only symbols in future_coins.txt
+python scan_futures.py --live       # use live Binance instead of TESTNET (demo)
 python scan_futures.py --backtest --bars 2000
 python scan_futures.py --backtest --bars 2000 --symbols BTC/USDT ETH/USDT --out report.json
 ```
@@ -51,7 +109,7 @@ Docker Compose bind-mounts `.env`, `future_coins.txt`, `scanning_logs.txt`, and 
 
 | File | Purpose |
 |---|---|
-| `scan_futures.py` | Scanner, signal logic, Telegram alerts, and backtester |
+| `scan_futures.py` | Scanner, signal logic, trading, Telegram alerts, and backtester |
 | `Dockerfile` / `docker-compose.yml` | Container build and live scanning service |
 | `docker-compose.backtest.yml` | Backtest service override |
 | `requirements.txt` | Python dependencies |
