@@ -40,7 +40,8 @@ Binance environment** (demo by default) and sends a Telegram alert:
 | `MARGIN_PCT` | `3` | Use 3% of the current quote balance as margin |
 | `LEVERAGE` | `20` | Isolated leverage; automatically drops to the symbol's own max when lower |
 | `TAKE_PROFIT_ROE_PCT` | `5` | Close at +5% return on the margin |
-| `STOP_LOSS_MARGIN_PCT` | `100` | Close after losing 100% of the margin |
+| `STOP_LOSS_MARGIN_PCT` | `100` | Maximum loss target; automatically tightened before the exchange liquidation price |
+| `LIQUIDATION_BUFFER_PCT` | `0.3` | Keep the stop this % of entry before liquidation |
 | `TRADING_QUOTE` | `USDT` | Only USDT-margined linear contracts are traded |
 | `TRADE_TRADFI_PERPS` | `false` | Trade Binance TradFi perpetuals after signing their agreement; otherwise scan-only |
 | `MAX_OPEN_POSITIONS` | `10` | Maximum number of concurrent positions (0 = unlimited) |
@@ -63,6 +64,9 @@ Order handling:
   target into a loss.
 - Stop-loss is placed as a close-all `STOP_MARKET` order, so it triggers even
   while the scanner sleeps and is not limited by the market-order quantity cap.
+  It is tightened when necessary to sit just before the exchange liquidation
+  price, because `-100%` of margin is beyond liquidation once maintenance
+  margin is included. `LIQUIDATION_BUFFER_PCT` controls that buffer.
 - If the symbol already has an open position, no new entry is made.
 - If the stop-loss cannot be placed, the position is flattened immediately. If
   only the TP limit fails, the stop-loss remains and the monitor handles the

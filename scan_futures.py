@@ -149,6 +149,9 @@ MARGIN_PCT = float(os.getenv("MARGIN_PCT", "3"))                      # % of bal
 LEVERAGE = int(os.getenv("LEVERAGE", "20"))
 TAKE_PROFIT_ROE_PCT = float(os.getenv("TAKE_PROFIT_ROE_PCT", "5"))    # +5% of margin
 STOP_LOSS_MARGIN_PCT = float(os.getenv("STOP_LOSS_MARGIN_PCT", "100"))  # -100% of margin
+# A -100% margin stop is beyond the liquidation price once maintenance margin
+# is included. Keep the stop this far before the exchange's liquidation price.
+LIQUIDATION_BUFFER_PCT = float(os.getenv("LIQUIDATION_BUFFER_PCT", "0.3"))
 TRADING_QUOTE = os.getenv("TRADING_QUOTE", "USDT").strip().upper()
 # Binance TradFi perpetuals (stocks, commodities, pre-IPO) require a one-time
 # agreement that cannot be accepted through the API. Keep them scan-only until
@@ -370,6 +373,37 @@ def bracket_prices(direction: str, entry: float, leverage: int) -> tuple[float, 
     return entry * (1 - tp_move), entry * (1 + sl_move)
 
 
+def estimated_liquidation_price(direction: str, entry: float, leverage: int,
+                                market: dict) -> float:
+    """Approximate the liquidation price when the API does not return one."""
+    info = market.get("info") or {}
+    try:
+        maintenance = float(info.get("maintMarginPercent") or 0) / 100.0
+    except (TypeError, ValueError):
+        maintenance = 0.0
+    if leverage <= 0 or maintenance <= 0:
+        return 0.0
+    if direction == "BUY":
+        return entry * (1 - 1.0 / leverage + maintenance)
+    return entry * (1 + 1.0 / leverage - maintenance)
+
+
+def stop_before_liquidation(direction: str, entry: float, stop: float,
+                            liquidation: float, buffer: float) -> float | None:
+    """Move `stop` before `liquidation` while keeping it on the entry side."""
+    if liquidation <= 0:
+        return stop
+    if direction == "BUY":
+        safe = liquidation + buffer
+        if safe >= entry:
+            return None
+        return max(stop, safe)
+    safe = liquidation - buffer
+    if safe <= entry:
+        return None
+    return min(stop, safe)
+
+
 def format_trade_alert(symbol: str, direction: str, trade: dict, signals: dict) -> str:
     icon = "🟢" if direction == "BUY" else "🔴"
     side = "LONG" if direction == "BUY" else "SHORT"
@@ -388,7 +422,8 @@ def format_trade_alert(symbol: str, direction: str, trade: dict, signals: dict) 
         f"Leverage: {trade['leverage']}x isolated  "
         f"Notional: {trade['notional']:.2f} {TRADING_QUOTE}",
         f"Take profit: {trade['tp']:.6g} (+{TAKE_PROFIT_ROE_PCT:g}% ROE)",
-        f"Stop loss: {trade['sl']:.6g} (-{STOP_LOSS_MARGIN_PCT:g}% of margin)",
+        f"Stop loss: {trade['sl']:.6g} "
+        f"(-{trade.get('sl_roe', STOP_LOSS_MARGIN_PCT):.1f}% of margin)",
         f"Rule: RSI({RSI_PERIOD}) + BB({BB_PERIOD},{BB_STD}) on "
         f"{' & '.join(triggered)} ({SIGNAL_MODE})",
         "",
@@ -740,6 +775,27 @@ async def _open_position(exchange, symbol: str, direction: str, ref_price: float
     actual_margin = amount * entry / max(1, leverage)
 
     tp, sl = bracket_prices(direction, entry, leverage)
+    liquidation = float(live[0].get("liquidationPrice") or 0)
+    if liquidation <= 0:
+        liquidation = estimated_liquidation_price(direction, entry, leverage, market)
+    tick = float((market.get("precision") or {}).get("price") or 0)
+    buffer = max(entry * LIQUIDATION_BUFFER_PCT / 100.0, tick * 5)
+    safe_sl = stop_before_liquidation(direction, entry, sl, liquidation, buffer)
+    if safe_sl is None:
+        log(f"[WARN] {symbol}: liquidation {liquidation:.8g} is too close for a "
+            f"safe stop; closing the new position")
+        try:
+            await close_position_market(exchange, symbol, side, amount)
+            await cancel_symbol_orders(exchange, symbol)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[WARN] {symbol}: emergency close failed: {exc}")
+        return {"status": "failed",
+                "detail": "liquidation too close to place a safe stop loss"}
+    if abs(safe_sl - sl) > max(tick, 0.0):
+        log(f"[INFO] {symbol}: SL tightened from {sl:.8g} to {safe_sl:.8g} "
+            f"to stay before liquidation {liquidation:.8g}")
+        sl = safe_sl
+
     trade = {
         "entry": entry,
         "amount": amount,
@@ -749,6 +805,7 @@ async def _open_position(exchange, symbol: str, direction: str, ref_price: float
         "leverage": leverage,
         "tp": tp,
         "sl": sl,
+        "sl_roe": abs(sl - entry) / entry * leverage * 100.0,
         "order_id": orders[0].get("id") if orders else None,
     }
 
@@ -1277,7 +1334,7 @@ async def run(once: bool = False, allowed: set[str] | None = None) -> None:
                     monitor_positions(trader, session, interval=MONITOR_INTERVAL))
                 log(f"[INFO] Position monitor: ON — checking every {MONITOR_INTERVAL}s, "
                     f"closing at +{TAKE_PROFIT_ROE_PCT:g}% / "
-                    f"-{STOP_LOSS_MARGIN_PCT:g}% ROE")
+                    f"-{STOP_LOSS_MARGIN_PCT:g}% ROE (SL capped before liquidation)")
             elif trading_active() and trader is not None:
                 log("[INFO] Position monitor: OFF — exchange TP/SL brackets remain active")
 
