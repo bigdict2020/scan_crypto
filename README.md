@@ -42,6 +42,7 @@ Binance environment** (demo by default) and sends a Telegram alert:
 | `TAKE_PROFIT_ROE_PCT` | `5` | Close at +5% return on the margin |
 | `STOP_LOSS_MARGIN_PCT` | `100` | Close after losing 100% of the margin |
 | `TRADING_QUOTE` | `USDT` | Only USDT-margined linear contracts are traded |
+| `TRADE_TRADFI_PERPS` | `false` | Trade Binance TradFi perpetuals after signing their agreement; otherwise scan-only |
 | `MAX_OPEN_POSITIONS` | `10` | Maximum number of concurrent positions (0 = unlimited) |
 | `MAX_TOTAL_MARGIN_PCT` | `30` | Maximum % of balance used as margin in total (0 = unlimited) |
 | `ALLOW_LIVE_TRADING` | `false` | Safety switch; live orders need this set to `true` |
@@ -66,6 +67,9 @@ Order handling:
 - If the stop-loss cannot be placed, the position is flattened immediately. If
   only the TP limit fails, the stop-loss remains and the monitor handles the
   +5% ROE exit.
+- Binance TradFi perpetuals (stocks, commodities, pre-IPO) are scan-only by
+  default because Binance requires a one-time agreement that the API cannot
+  accept. Sign it in Binance, then set `TRADE_TRADFI_PERPS=true` to trade them.
 - Live mode never places orders unless `ALLOW_LIVE_TRADING=true`.
 
 ### Position monitor

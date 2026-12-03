@@ -150,6 +150,10 @@ LEVERAGE = int(os.getenv("LEVERAGE", "20"))
 TAKE_PROFIT_ROE_PCT = float(os.getenv("TAKE_PROFIT_ROE_PCT", "5"))    # +5% of margin
 STOP_LOSS_MARGIN_PCT = float(os.getenv("STOP_LOSS_MARGIN_PCT", "100"))  # -100% of margin
 TRADING_QUOTE = os.getenv("TRADING_QUOTE", "USDT").strip().upper()
+# Binance TradFi perpetuals (stocks, commodities, pre-IPO) require a one-time
+# agreement that cannot be accepted through the API. Keep them scan-only until
+# the account has signed it and this is explicitly enabled.
+TRADE_TRADFI_PERPS = os.getenv("TRADE_TRADFI_PERPS", "false").strip().lower() in {"1", "true", "yes", "on"}
 # Portfolio safety caps. Set either to 0 to disable that cap.
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "10"))
 MAX_TOTAL_MARGIN_PCT = float(os.getenv("MAX_TOTAL_MARGIN_PCT", "30"))  # % of balance in use
@@ -431,6 +435,15 @@ def market_filter_value(market: dict, filter_type: str, key: str) -> float:
     return 0.0
 
 
+def is_tradfi_market(market: dict) -> bool:
+    """True for Binance TradFi perpetuals that need a separate agreement."""
+    info = market.get("info") or {}
+    if str(info.get("contractType") or "").upper() == "TRADIFI_PERPETUAL":
+        return True
+    subtypes = info.get("underlyingSubType") or []
+    return any("tradfi" in str(item).lower() for item in subtypes)
+
+
 async def max_leverage_for(exchange, symbol: str, cap: int) -> int | None:
     """Return the highest leverage the symbol supports, capped at `cap`."""
     try:
@@ -544,6 +557,10 @@ async def _open_position(exchange, symbol: str, direction: str, ref_price: float
     if market.get("quote") != TRADING_QUOTE:
         return {"status": "skipped",
                 "detail": f"only {TRADING_QUOTE}-margined contracts are traded"}
+    if not TRADE_TRADFI_PERPS and is_tradfi_market(market):
+        return {"status": "skipped",
+                "detail": "TradFi perpetual — sign the Binance agreement and "
+                          "set TRADE_TRADFI_PERPS=true to trade it"}
 
     try:
         positions = await exchange.fetch_positions()
@@ -697,6 +714,10 @@ async def _open_position(exchange, symbol: str, direction: str, ref_price: float
                     return {"status": "failed",
                             "detail": f"could not fill full position (short by {remaining:g})"}
     except Exception as exc:  # noqa: BLE001
+        message = str(exc)
+        if "-4411" in message or "tradfi-perps" in message.lower():
+            return {"status": "skipped",
+                    "detail": "TradFi-Perps agreement is not signed for this account"}
         return {"status": "failed",
                 "detail": f"entry order failed: {type(exc).__name__}: {exc}"}
 
