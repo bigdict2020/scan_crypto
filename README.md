@@ -1,6 +1,6 @@
 # scan_crypto
 
-**Version 01** (`v0.1.0`) — Binance Futures scanner with RSI + Bollinger Bands confluence and Telegram alerts.
+**Version 02** (`v2.0`) — Binance Futures auto-trader for demo and live accounts, with RSI + Bollinger Bands signals, position monitoring, and Telegram alerts.
 
 ## Strategy
 
